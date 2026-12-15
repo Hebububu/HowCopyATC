@@ -1,0 +1,5 @@
+[env]
+# The cmake crate builds whisper.cpp without /O2 on MSVC, which makes it ~10x slower.
+# whisper-rs-sys forwards CMAKE_* variables to CMake, so set the release flags here.
+CMAKE_C_FLAGS_RELEASE = "/O2 /Ob2 /DNDEBUG /utf-8 -nologo -MD -W0"
+CMAKE_CXX_FLAGS_RELEASE = "/O2 /Ob2 /DNDEBUG /utf-8 -nologo -MD -W0"
