@@ -1,0 +1,14 @@
+/target
+
+# Whisper models (large binary files)
+/models/
+*.bin
+*.gguf
+
+# Recorded transmissions and logs contain other people's voices: keep them local
+/recordings/
+/logs/
+*.wav
+
+# Local config overrides
+howcopyatc.local.toml
