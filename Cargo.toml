@@ -8,10 +8,14 @@ anyhow = "1.0.105"
 chrono = "0.4.46"
 clap = { version = "4.6.10", features = ["derive"] }
 ctrlc = "3.5.4"
+enable-ansi-support = "0.3.1"
 hound = "3.5.1"
+regex = "1.13.2"
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
+strsim = "0.11.1"
 sysinfo = "0.40.5"
+ureq = { version = "3.6.0", default-features = false, features = ["native-tls", "json", "gzip"] }
 wasapi = "0.28.0"
 whisper-rs = "0.16.0"
 

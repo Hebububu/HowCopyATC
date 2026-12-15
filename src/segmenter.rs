@@ -182,6 +182,11 @@ impl Segmenter {
         self.cfg.threshold_db.max(floor + self.cfg.margin_db)
     }
 
+    /// End of input: close a transmission that is still open.
+    pub fn flush(&mut self, now: Instant) -> Option<Event> {
+        if self.in_speech { Some(self.finish(now)) } else { None }
+    }
+
     /// Call regularly: ends a transmission when audio stopped arriving altogether.
     pub fn tick(&mut self, now: Instant) -> Option<Event> {
         let last = self.last_loud?;

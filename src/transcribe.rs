@@ -7,13 +7,27 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use whisper_rs::{FullParams, SamplingStrategy, WhisperContext, WhisperContextParameters, WhisperState};
 
+/// Decoding and audio options, for comparing accuracy against speed.
+#[derive(Clone, Debug, Default)]
+pub struct Decode {
+    pub prompt: Option<String>,
+    /// Shrink the encoder window to the audio length instead of always encoding 30 s.
+    pub short_ctx: bool,
+    /// Beam search width; 0 or 1 is greedy.
+    pub beam: usize,
+    /// Re-decode at higher temperature when the result looks unreliable (Whisper's default).
+    pub fallback: bool,
+    /// Keep only the radio voice band, 300-3400 Hz.
+    pub bandpass: bool,
+    /// Bring each transmission to the same loudness.
+    pub normalize: bool,
+}
+
 pub struct Transcriber {
     _ctx: WhisperContext,
     state: WhisperState,
     threads: i32,
-    prompt: Option<String>,
-    /// Shrink the encoder window to the audio length instead of always encoding 30 s.
-    short_ctx: bool,
+    opts: Decode,
 }
 
 pub struct Transcript {
@@ -25,7 +39,7 @@ pub struct Transcript {
 }
 
 impl Transcriber {
-    pub fn load(model: &Path, use_gpu: bool, prompt: Option<String>, short_ctx: bool) -> Result<Self> {
+    pub fn load(model: &Path, use_gpu: bool, opts: Decode) -> Result<Self> {
         whisper_rs::install_logging_hooks(); // silence whisper.cpp's console output
         let mut cp = WhisperContextParameters::default();
         cp.use_gpu(use_gpu);
@@ -33,11 +47,30 @@ impl Transcriber {
             .with_context(|| format!("could not load model {}", model.display()))?;
         let state = ctx.create_state().context("could not create whisper state")?;
         let threads = std::thread::available_parallelism().map(|n| n.get() as i32).unwrap_or(4).min(8);
-        Ok(Self { _ctx: ctx, state, threads, prompt, short_ctx })
+        Ok(Self { _ctx: ctx, state, threads, opts })
     }
 
     pub fn transcribe(&mut self, samples: &[f32]) -> Result<Transcript> {
-        let mut p = FullParams::new(SamplingStrategy::Greedy { best_of: 1 });
+        let processed;
+        let samples = if self.opts.bandpass || self.opts.normalize {
+            let mut v = samples.to_vec();
+            if self.opts.bandpass {
+                bandpass(&mut v);
+            }
+            if self.opts.normalize {
+                normalize(&mut v);
+            }
+            processed = v;
+            &processed[..]
+        } else {
+            samples
+        };
+        let strategy = if self.opts.beam >= 2 {
+            SamplingStrategy::BeamSearch { beam_size: self.opts.beam as i32, patience: -1.0 }
+        } else {
+            SamplingStrategy::Greedy { best_of: 1 }
+        };
+        let mut p = FullParams::new(strategy);
         p.set_language(Some("en"));
         p.set_translate(false);
         p.set_n_threads(self.threads);
@@ -46,12 +79,14 @@ impl Transcriber {
         p.set_no_timestamps(true);
         p.set_suppress_blank(true);
         p.set_suppress_nst(true);
-        p.set_temperature_inc(0.0); // never re-decode: speed over robustness
+        if !self.opts.fallback {
+            p.set_temperature_inc(0.0); // never re-decode: speed over robustness
+        }
         p.set_print_special(false);
         p.set_print_progress(false);
         p.set_print_realtime(false);
         p.set_print_timestamps(false);
-        if let Some(prompt) = &self.prompt {
+        if let Some(prompt) = &self.opts.prompt {
             p.set_initial_prompt(prompt);
         }
         // Radio speech is ~4 tokens/s. A cap at twice that stops a repetition loop early
@@ -68,7 +103,7 @@ impl Transcriber {
         } else {
             samples
         };
-        if self.short_ctx {
+        if self.opts.short_ctx {
             // The encoder sees 50 frames per second of audio (1500 = 30 s). Encoding only what
             // is there, plus a margin, is much faster for 2-10 s radio calls.
             let frames = (input.len() as f32 / 16_000.0 * 50.0).ceil() as i32 + 64;
@@ -88,6 +123,44 @@ impl Transcriber {
         let (text, repeated) = collapse_repeats(text.trim());
         Ok(Transcript { text, no_speech_prob, elapsed, repeated })
     }
+}
+
+/// Second-order (RBJ biquad) high-pass at 300 Hz then low-pass at 3400 Hz, at 16 kHz: the band a
+/// VHF radio carries. Removes engine rumble and hiss outside the voice.
+fn bandpass(x: &mut [f32]) {
+    fn biquad(x: &mut [f32], f0: f32, highpass: bool) {
+        let w0 = 2.0 * std::f32::consts::PI * f0 / 16_000.0;
+        let (sin, cos) = w0.sin_cos();
+        let alpha = sin / (2.0 * std::f32::consts::FRAC_1_SQRT_2);
+        let (b0, b1, b2) = if highpass {
+            ((1.0 + cos) / 2.0, -(1.0 + cos), (1.0 + cos) / 2.0)
+        } else {
+            ((1.0 - cos) / 2.0, 1.0 - cos, (1.0 - cos) / 2.0)
+        };
+        let (a0, a1, a2) = (1.0 + alpha, -2.0 * cos, 1.0 - alpha);
+        let (mut x1, mut x2, mut y1, mut y2) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+        for s in x.iter_mut() {
+            let y = (b0 * *s + b1 * x1 + b2 * x2 - a1 * y1 - a2 * y2) / a0;
+            x2 = x1;
+            x1 = *s;
+            y2 = y1;
+            y1 = y;
+            *s = y;
+        }
+    }
+    biquad(x, 300.0, true);
+    biquad(x, 3400.0, false);
+}
+
+/// Scale to about -20 dBFS RMS, at most +20 dB, without letting peaks clip.
+fn normalize(x: &mut [f32]) {
+    let rms = (x.iter().map(|s| s * s).sum::<f32>() / x.len().max(1) as f32).sqrt();
+    let peak = x.iter().fold(0.0f32, |m, s| m.max(s.abs()));
+    if rms < 1e-6 || peak < 1e-6 {
+        return;
+    }
+    let gain = (0.1 / rms).min(10.0).min(0.95 / peak);
+    x.iter_mut().for_each(|s| *s *= gain);
 }
 
 /// Whisper's well-known inventions on silence or noise.
